@@ -1,0 +1,4 @@
+# never commit a nested clone or local logs
+mangohud-logger/
+mango-logs/
+*.csv
