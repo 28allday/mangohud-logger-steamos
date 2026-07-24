@@ -21,8 +21,9 @@ won't trample anything you wrote by hand):
 
 1. **`~/.config/MangoHud/MangoHud.conf`** — appends a marker-bracketed block
    with `output_folder`, `autostart_log=1`, `log_duration=0` (= until you
-   quit), `log_interval=100`, `toggle_logging=Shift_L+F2`, and a
-   `no_display=0` override. (Also serves as the on/off state marker.)
+   quit), `log_interval=100`, `toggle_logging=Shift_L+F2`, a `no_display=0`
+   override, and a `gpu_list=<index>` pin (see [GPU selection](#gpu-selection)).
+   (Also serves as the on/off state marker.)
 
 2. **`~/.config/environment.d/95-mangohud-logger.conf`** — contains:
    - `MANGOHUD=1` so the Vulkan loader auto-injects MangoHud into every game.
@@ -38,6 +39,40 @@ won't trample anything you wrote by hand):
    turns off `STEAM_USE_MANGOAPP`. Not written on stock SteamOS.
 
 When you toggle it off, the script removes everything it wrote.
+
+## GPU selection
+
+MangoHud logs stats for **one** GPU. On a hybrid machine — a discrete
+NVIDIA/AMD card alongside an AMD/Intel iGPU (common on modern AMD desktops,
+laptops, and handhelds) — MangoHud's default frequently latches onto the *idle*
+iGPU, so every `gpu_*` column in the CSV reads ~0 (0 % load, idle clocks, idle
+power) even while the discrete card does all the rendering.
+
+On enable, the script auto-detects the GPU that's actually rendering games and
+pins MangoHud to it with `gpu_list=<index>`. It's **vendor-agnostic**:
+
+- **Single GPU** (any vendor) → that GPU.
+- **Discrete NVIDIA** present → the NVIDIA card.
+- **Two AMD/Intel GPUs** → the one with the most VRAM (the discrete card;
+  iGPUs report little or none).
+
+It works by mapping DRM render nodes (`renderD128`, `renderD129`, …) to
+MangoHud's `gpu_list` index order. The chosen GPU is printed on enable:
+
+```
+:: gpu logged:   gpu_list=0 → renderD128 (NVIDIA), 2 GPU(s) detected
+```
+
+If the guess is wrong, override it:
+
+```bash
+MANGOHUD_LOGGER_GPU=amd    ./mangohud-logger.sh   # or: nvidia | intel
+MANGOHUD_LOGGER_GPU=1      ./mangohud-logger.sh   # or an explicit gpu_list index
+```
+
+> **NVIDIA note:** MangoHud reads NVIDIA load/power/clocks via NVML. If NVML
+> (`libnvidia-ml`, shipped with `nvidia-utils`) is missing, the script warns you
+> — without it the NVIDIA `gpu_*` columns stay at 0.
 
 ## Session-flavor detection
 
@@ -140,12 +175,29 @@ mangohud-logger
 ## Usage
 
 ```bash
-./mangohud-logger.sh
+./mangohud-logger.sh                # toggle logging on/off (default)
+./mangohud-logger.sh doctor         # report GPU/CPU telemetry readiness (no changes)
+./mangohud-logger.sh fix-cpu-power  # make RAPL CPU-power counters readable (sudo)
+./mangohud-logger.sh help           # usage
 ```
 
-No flags, no subcommands. First run enables; second run disables. After the
+Run with no argument to toggle: first run enables, second disables. After the
 first enable, **log out and back in** (Game Mode users: fully restart into Game
 Mode) so the env vars become effective. You only need to do that once.
+
+Before your first benchmark, run `doctor` — it tells you exactly which columns
+will hold real data and what (if anything) needs fixing:
+
+```
+:: GPUs (DRM render nodes):
+     renderD128  (NVIDIA)
+     renderD129  (AMD)
+✓ will log: gpu_list=0 → renderD128 (NVIDIA), 2 GPU(s) detected
+✓   NVML present → NVIDIA load/power/clocks will log
+:: CPU: AMD
+✓   temp source: hwmon 'k10temp' → cpu_temp will log
+!   power (RAPL): root-only → cpu_power = 0.  Fix:  mangohud-logger.sh fix-cpu-power
+```
 
 In-game keys (set by the script's MangoHud block):
 
@@ -156,6 +208,29 @@ In-game keys (set by the script's MangoHud block):
 
 CSV files appear in `~/Downloads/mango-logs/`. Drop them into
 <https://flightlessmango.com/> for graphs, or open in a spreadsheet.
+
+## CPU power (`cpu_power` column reads 0?)
+
+MangoHud reads CPU package power from the RAPL powercap energy counters. Since
+CVE-2020-8694 those counters are **root-only** (mode `0400`), so user-mode
+MangoHud can't read them and `cpu_power` logs as `0`. This is the same on **AMD
+and Intel** — the powercap interface is named `intel-rapl` on both (it's the
+framework name; on AMD `intel_rapl_msr` feeds it from the Zen RAPL MSRs).
+
+`fix-cpu-power` installs a udev rule
+(`/etc/udev/rules.d/60-mangohud-logger-rapl.rules`) that makes `energy_uj`
+user-readable, and applies it immediately:
+
+```bash
+./mangohud-logger.sh fix-cpu-power
+```
+
+> **Security note:** this re-exposes the low-severity PLATYPUS power
+> side-channel. Fine for a personal gaming/benchmark box; skip it on shared or
+> multi-user machines. Remove the rule file to revert.
+
+CPU **temperature** needs no fix — it comes from hwmon (`k10temp`/`zenpower` on
+AMD, `coretemp` on Intel) and works out of the box.
 
 ## Compatibility
 
