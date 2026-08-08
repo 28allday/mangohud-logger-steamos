@@ -7,9 +7,12 @@
 #
 # What it manages on enable:
 #   1. ~/.config/MangoHud/MangoHud.conf
-#      → appends a marker block with output_folder, autostart_log, etc.
-#      → keeps your existing keys; overrides `no_display` while logging
-#        (autostart_log rides on the render hook that no_display disables).
+#      → appends a marker block with output_folder, toggle_logging=F8, etc.
+#        Logging does NOT start by itself — F8 starts it, F8 stops it (desktop
+#        and plus-flavor; in SteamOS Game Mode use `mangohudctl` instead, the
+#        keybind never reaches mangoapp there).
+#      → keeps your existing keys; overrides `no_display` while enabled
+#        (logging rides on the render hook that no_display disables).
 #      → pins gpu_list to the GPU actually rendering games (see below), so the
 #        gpu_* columns log real data instead of an idle second GPU.
 #   2. ~/.config/environment.d/95-mangohud-logger.conf
@@ -63,7 +66,8 @@ detect_gs_flavor() {
 GS_FLAVOR="$(detect_gs_flavor)"
 
 # The per-game launch-option string that makes logging work on the steamos
-# flavor (repoints MANGOHUD_CONFIGFILE back at our config so autostart_log fires).
+# flavor (repoints MANGOHUD_CONFIGFILE back at our config; the in-game Vulkan
+# layer it forces DOES honour the F8 toggle, unlike mangoapp).
 LAUNCH_OPT="MANGOHUD_CONFIGFILE=$CONFIG_FILE mangohud %command%"
 
 # Resolve Downloads via xdg-user-dir if available, else the user-dirs.dirs file,
@@ -397,12 +401,14 @@ else
     printf '%s\n' "$MARKER_BEGIN"
     printf '# Added by mangohud-logger — remove this block to disable logging.\n'
     printf 'output_folder=%s\n' "$LOG_DIR"
-    printf 'autostart_log=1\n'
+    printf 'autostart_log=0\n'
     printf 'log_duration=0\n'
-    printf 'log_interval=100\n'
-    printf 'toggle_logging=Shift_L+F2\n'
-    # Override any earlier `no_display` — MangoHud's autostart_log rides on the
-    # render hook, which `no_display` disables. Without this, logs never start.
+    # 0 = one row per frame (matches CapFrameX's per-present captures; needed
+    # for comparable frametime/percentile analysis — 100 would be 10 rows/s).
+    printf 'log_interval=0\n'
+    printf 'toggle_logging=F8\n'
+    # Override any earlier `no_display` — MangoHud's logging rides on the
+    # render hook, which `no_display` disables. Without this, F8 does nothing.
     printf 'no_display=0\n'
     # Pin the GPU MangoHud logs to the actual gaming GPU (see select_gpu). Omitted
     # only when no render node was found, so MangoHud keeps its own default.
@@ -415,7 +421,7 @@ else
   # in SteamOS Game Mode — that session forces MANGOHUD_CONFIGFILE=<tmp>/no_display,
   # but it never sets MANGOHUD_CONFIG, so ours (from environment.d) wins for every game.
   # NOTE: relies on output_folder having no commas/spaces (true for the default path).
-  MH_INLINE="output_folder=$LOG_DIR,autostart_log=1,log_duration=0,log_interval=100,toggle_logging=Shift_L+F2,no_display=0"
+  MH_INLINE="output_folder=$LOG_DIR,autostart_log=0,log_duration=0,log_interval=0,toggle_logging=F8,no_display=0"
   [[ -n "$GPU_INDEX" ]] && MH_INLINE+=",gpu_list=$GPU_INDEX"
 
   mkdir -p "$ENV_DIR"
@@ -425,9 +431,11 @@ $GS_OWNED_MARKER Delete this file (or re-run the script) to remove.
 MANGOHUD=1
 # MANGOHUD_CONFIG (inline) OVERRIDES MANGOHUD_CONFIGFILE. SteamOS Game Mode forces
 # MANGOHUD_CONFIGFILE=<tmp>/no_display, which would otherwise suppress our config and
-# stop logging. This inline config wins over it, so autostart_log/output_folder take
+# stop logging. This inline config wins over it, so output_folder/log_interval take
 # effect for every game with NO per-game launch options. Verified: MANGOHUD_CONFIG
-# beats a no_display configfile (vkcube CSV log produced).
+# beats a no_display configfile (vkcube CSV log produced, under autostart_log=1).
+# In Game Mode start/stop logs with: mangohudctl set log_session true|false
+# (mangoapp ignores the toggle_logging keybind — verified under nested gamescope).
 MANGOHUD_CONFIG=$MH_INLINE
 EOF
 
@@ -494,9 +502,9 @@ EOF
   fi
   [[ -z "$(cpu_temp_source)" ]] && warn "no known CPU temp sensor found — cpu_temp may read 0."
 
-  ok "MangoHud logging enabled"
+  ok "MangoHud logger enabled — logging stays OFF until you start it by hand"
   info "log folder:   $LOG_DIR"
-  info "toggle key:   Shift+F2 (during a game)"
+  info "toggle key:   F8 starts logging, F8 again stops it and writes the CSV"
   info "config file:  $CONFIG_FILE"
   info "env file:     $ENV_FILE  (MANGOHUD=1)"
   info "gpu logged:   ${GPU_DESC:-MangoHud default}"
@@ -505,18 +513,20 @@ EOF
   fi
   info "cpu ($( cpu_vendor )):    temp=$( [[ -n "$(cpu_temp_source)" ]] && echo ok || echo none )  power(RAPL)=$rapl"
   info "session type: $GS_FLAVOR  (gamescope override: $gs_action)"
-  info "note: while logging is on, the HUD becomes visible during games"
-  info "      (autostart_log needs the render hook that no_display disables)"
+  info "note: while the logger is enabled, the HUD is visible during games"
+  info "      (logging needs the render hook that no_display disables)"
 
   if [[ "$GS_FLAVOR" == "steamos" ]]; then
     # SteamOS Game Mode forces MANGOHUD_CONFIGFILE=<tmp>/no_display, but our
-    # MANGOHUD_CONFIG (set above in environment.d) overrides it for every game —
-    # so logging IS global here, no per-game launch options needed.
-    info "→ logging is GLOBAL via MANGOHUD_CONFIG — no per-game launch options needed."
+    # MANGOHUD_CONFIG (set above in environment.d) overrides it for every game.
+    # The logger there is mangoapp, which ignores the F8 keybind — start/stop
+    # by hand with mangohudctl instead.
+    info "→ the logger config is GLOBAL via MANGOHUD_CONFIG — no per-game launch options."
+    warn "F8 does NOT work in Game Mode (mangoapp ignores the keybind). Start/stop with:"
+    printf '    \033[1mmangohudctl set log_session true\033[0m    # start\n'
+    printf '    \033[1mmangohudctl set log_session false\033[0m   # stop + write CSV\n'
     warn "log out and back into Game Mode (or reboot) so environment.d takes effect."
-    info "while logging, the in-game MangoHud overlay will be visible (autostart_log"
-    info "needs the render hook that no_display disables) — that's expected."
-    info "fallback for a single game (e.g. if you don't want to restart the session):"
+    info "for the in-game Vulkan layer (F8 works) in a single game, use launch options:"
     printf '    \033[1m%s\033[0m\n' "$LAUNCH_OPT"
   else
     warn "log out and back in (or restart your gamescope session) so the env var takes effect."

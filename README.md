@@ -4,8 +4,10 @@ One-touch toggle for MangoHud CSV logging on Linux gaming-launcher systems
 (SteamOS Game Mode, DeckShift, super-alt-S, plain `gamescope-session-plus`, or
 any setup that already uses MangoHud).
 
-Run the script — it switches logging on if it's off, off if it's on. CSV
-samples land in `~/Downloads/mango-logs/`. That's the entire interface.
+Run the script to arm the logger (run again to disarm). Nothing is logged
+until you start a log by hand: **F8** starts and stops it on the desktop /
+`plus` flavor, `mangohudctl set log_session true|false` does it in SteamOS
+Game Mode. Each stop writes a CSV to `~/Downloads/mango-logs/`.
 
 ## Why this exists
 
@@ -20,8 +22,9 @@ The script writes marker-tagged files (so it can clean them up on disable, and
 won't trample anything you wrote by hand):
 
 1. **`~/.config/MangoHud/MangoHud.conf`** — appends a marker-bracketed block
-   with `output_folder`, `autostart_log=1`, `log_duration=0` (= until you
-   quit), `log_interval=100`, `toggle_logging=Shift_L+F2`, a `no_display=0`
+   with `output_folder`, `autostart_log=0` (logging waits for you to start
+   it), `log_duration=0` (= until you stop it), `log_interval=0` (one row
+   per frame, CapFrameX-comparable), `toggle_logging=F8`, a `no_display=0`
    override, and a `gpu_list=<index>` pin (see [GPU selection](#gpu-selection)).
    (Also serves as the on/off state marker.)
 
@@ -105,17 +108,20 @@ does nothing here, and you can't override `STEAM_USE_MANGOAPP` from
 CSV logs itself. Steam launches mangoapp with your systemd user environment, so
 it inherits the `MANGOHUD_CONFIG` from file #2. `MANGOHUD_CONFIG` takes
 precedence over the session's `no_display` `MANGOHUD_CONFIGFILE`, so mangoapp
-picks up `autostart_log`/`output_folder` and logs every game — **no per-game
-launch options needed.**
+picks up `output_folder`/`log_interval` for every game — **no per-game launch
+options needed.** mangoapp ignores the `toggle_logging` keybind, though, so
+start/stop logs with `mangohudctl` (see [Usage](#usage)).
 
 Notes:
-- Logs are named **`mangoapp_<timestamp>.csv`** (the logger is mangoapp, not the
-  in-game layer), so a file spans a Game Mode session rather than one-per-game.
+- Logs are named **`mangoapp_<timestamp>.csv`** (the logger is mangoapp, not
+  the in-game layer) — one file per `mangohudctl` start/stop.
 - **You must fully restart into Game Mode once after enabling** (log out/in or
   reboot) so mangoapp inherits `MANGOHUD_CONFIG`. If you enable while already in
-  Game Mode, that session won't have it and nothing logs.
-- Verified on SteamOS 3.9 with MangoHud 0.8.3-rc1: a Proton game (DREDGE) in
-  Game Mode produced a 1039-row `mangoapp_*.csv` of real fps/frametime data.
+  Game Mode, that session won't have it and nothing can log.
+- The env-var route was verified on SteamOS 3.9 with MangoHud 0.8.3-rc1: a
+  Proton game (DREDGE) in Game Mode produced a 1039-row `mangoapp_*.csv` of
+  real fps/frametime data (that run used `autostart_log=1`; manual
+  `mangohudctl` start/stop was verified separately under nested gamescope).
 
 **Per-game fallback** (if you don't want to restart the session, or want the
 in-game Vulkan layer instead of mangoapp): set this in a game's
@@ -127,10 +133,10 @@ MANGOHUD_CONFIGFILE=$HOME/.config/MangoHud/MangoHud.conf mangohud %command%
 
 ## Gotchas it works around
 
-- **`no_display` blocks `autostart_log`.** MangoHud's `autostart_log` rides on
-  the render hook that `no_display` disables, so the log never starts. The
-  script's block ends with `no_display=0`. Tradeoff: while logging is on, the
-  HUD is visible during games.
+- **`no_display` blocks logging.** MangoHud's logging rides on the render
+  hook that `no_display` disables, so starting a log would do nothing. The
+  script's block ends with `no_display=0`. Tradeoff: while the logger is
+  enabled, the HUD is visible during games.
 
 - **The system session forces a `no_display` config file.** Both session
   flavors export `MANGOHUD_CONFIGFILE` pointing at a temp file containing only
@@ -142,8 +148,8 @@ MANGOHUD_CONFIGFILE=$HOME/.config/MangoHud/MangoHud.conf mangohud %command%
   script leans into it and lets mangoapp do the logging (see above). On `plus`
   the override sets `STEAM_USE_MANGOAPP=0` to use the in-game layer.
 
-- **`log_duration=0` means "log forever".** Empirically `0` = log until you quit
-  or hit the toggle key.
+- **`log_duration=0` means "log until stopped".** Empirically `0` = log until
+  you quit or stop it (F8 / `mangohudctl`).
 
 - **`MANGOHUD=1` only injects the Vulkan layer.** OpenGL-only games still need
   `mangohud %command%` in Steam launch options or an `LD_PRELOAD` wrapper.
@@ -203,10 +209,10 @@ In-game keys (set by the script's MangoHud block):
 
 | Key | Action |
 |---|---|
-| `Shift+F2` | Toggle logging on/off mid-game — **desktop only, see below** |
+| `F8` | Start logging; press again to stop and write the CSV (logging never starts on its own) — **desktop only, see below** |
 | Your existing `toggle_hud` key | Hide the HUD overlay (logging keeps running) |
 
-> **`Shift+F2` does not work in SteamOS Game Mode.** There the logger is
+> **`F8` does not work in SteamOS Game Mode.** There the logger is
 > mangoapp, not the in-game Vulkan layer, and mangoapp ignores the keybind.
 > Verified under nested gamescope: the keypress produced no log at all. To
 > start/stop a log by hand in Game Mode, use `mangohudctl` (ships with MangoHud),
