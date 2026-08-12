@@ -5,9 +5,9 @@ One-touch toggle for MangoHud CSV logging on Linux gaming-launcher systems
 any setup that already uses MangoHud).
 
 Run the script to arm the logger (run again to disarm). Nothing is logged
-until you start a log by hand: **F8** starts and stops it on the desktop /
-`plus` flavor, `mangohudctl set log_session true|false` does it in SteamOS
-Game Mode. Each stop writes a CSV to `~/Downloads/mango-logs/`.
+until you start a log by hand: **F8** starts and stops it — on the desktop,
+on the `plus` flavor, and in SteamOS Game Mode. Each stop writes a CSV to
+`~/Downloads/mango-logs/`.
 
 ## Why this exists
 
@@ -36,7 +36,12 @@ won't trample anything you wrote by hand):
    Requires a logout/login to take effect (systemd-user only reads
    `environment.d/*.conf` at session start).
 
-3. **`~/.config/gamescope-session-plus/sessions.d/steam`** — *only written on
+3. **`~/.local/bin/mangohud-f8d`** + **`~/.config/systemd/user/mangohud-f8d.service`**
+   — *only written on the `steamos` session flavor.* A small dependency-free
+   user daemon that makes `F8` work in Game Mode; see
+   [F8 in Game Mode](#f8-in-game-mode).
+
+4. **`~/.config/gamescope-session-plus/sessions.d/steam`** — *only written on
    the `gamescope-session-plus` session flavor* (see flavor detection below).
    A user-level override that unsets the system's `MANGOHUD_CONFIGFILE` and
    turns off `STEAM_USE_MANGOAPP`. Not written on stock SteamOS.
@@ -151,6 +156,10 @@ MANGOHUD_CONFIGFILE=$HOME/.config/MangoHud/MangoHud.conf mangohud %command%
 - **`log_duration=0` means "log until stopped".** Empirically `0` = log until
   you quit or stop it (F8 / `mangohudctl`).
 
+- **mangoapp cannot see its own keybind in Game Mode.** Each game gets its own
+  xwayland server, so the helper daemon reads evdev instead — see
+  [F8 in Game Mode](#f8-in-game-mode).
+
 - **`MANGOHUD=1` only injects the Vulkan layer.** OpenGL-only games still need
   `mangohud %command%` in Steam launch options or an `LD_PRELOAD` wrapper.
 
@@ -209,19 +218,41 @@ In-game keys (set by the script's MangoHud block):
 
 | Key | Action |
 |---|---|
-| `F8` | Start logging; press again to stop and write the CSV (logging never starts on its own) — **desktop only, see below** |
+| `F8` | Start logging; press again to stop and write the CSV (logging never starts on its own) |
 | Your existing `toggle_hud` key | Hide the HUD overlay (logging keeps running) |
 
-> **`F8` does not work in SteamOS Game Mode.** There the logger is
-> mangoapp, not the in-game Vulkan layer, and mangoapp ignores the keybind.
-> Verified under nested gamescope: the keypress produced no log at all. To
-> start/stop a log by hand in Game Mode, use `mangohudctl` (ships with MangoHud),
-> which drives mangoapp over a message queue and needs no display or focus:
->
-> ```bash
-> mangohudctl set log_session true    # start
-> mangohudctl set log_session false   # stop (also writes a _summary.csv)
-> ```
+### F8 in Game Mode
+
+In Game Mode the logger is **mangoapp**, not the in-game Vulkan layer, and
+mangoapp's own `toggle_logging` keybind can never fire there. It detects the key
+with `XQueryKeymap` on the X display it was launched with — Steam's xwayland —
+but `/usr/lib/steamos/gamescope-session` runs `gamescope --xwayland-count 2`
+with `STEAM_MULTIPLE_XWAYLANDS=1`, so a running game gets its **own** xwayland
+server and the keypress is delivered there. mangoapp polls the wrong X server.
+
+On the `steamos` flavor the script therefore installs **`mangohud-f8d`**, a
+dependency-free Python daemon run as a systemd user service. It reads the key
+straight off the evdev device (no X involved) and drives mangoapp with
+`mangohudctl`, which talks over a kernel-global SysV message queue and needs
+neither a display nor window focus. It ignores the key while mangoapp isn't
+running, so on the desktop the Vulkan layer keeps handling `F8` itself and you
+never get a double toggle.
+
+```bash
+journalctl --user -u mangohud-f8d      # what it saw / did
+systemctl --user edit mangohud-f8d     # Environment=MANGOHUD_F8D_KEY=F10
+```
+
+You can still drive mangoapp by hand if you prefer:
+
+```bash
+mangohudctl set log_session true    # start
+mangohudctl set log_session false   # stop (also writes a _summary.csv)
+```
+
+> **Caveat:** uinput-created virtual devices get no user ACL on SteamOS, so a
+> controller chord mapped to `F8` through Steam Input is not seen — the helper
+> needs a real keyboard.
 
 CSV files appear in `~/Downloads/mango-logs/`. Drop them into
 <https://flightlessmango.com/> for graphs, or open in a spreadsheet.
@@ -252,7 +283,8 @@ AMD, `coretemp` on Intel) and works out of the box.
 ## Compatibility
 
 - **SteamOS Game Mode** (`/usr/lib/steamos/gamescope-session`) — logs via
-  mangoapp; see [Game Mode](#steamos-game-mode).
+  mangoapp; see [Game Mode](#steamos-game-mode). `F8` works here through the
+  `mangohud-f8d` helper.
 - **DeckShift** ([28allday/DeckShift](https://github.com/28allday/DeckShift))
   — gamescope-session-plus based.
 - **super-alt-S** ([28allday/super-alt-S-cachy-deckmode](https://github.com/28allday/super-alt-S-cachy-deckmode))

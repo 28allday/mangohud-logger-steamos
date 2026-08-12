@@ -8,9 +8,9 @@
 # What it manages on enable:
 #   1. ~/.config/MangoHud/MangoHud.conf
 #      → appends a marker block with output_folder, toggle_logging=F8, etc.
-#        Logging does NOT start by itself — F8 starts it, F8 stops it (desktop
-#        and plus-flavor; in SteamOS Game Mode use `mangohudctl` instead, the
-#        keybind never reaches mangoapp there).
+#        Logging does NOT start by itself — F8 starts it, F8 stops it. That
+#        holds in SteamOS Game Mode too, via the small helper daemon in (3);
+#        mangoapp's own keybind cannot see the key there (see install_f8_daemon).
 #      → keeps your existing keys; overrides `no_display` while enabled
 #        (logging rides on the render hook that no_display disables).
 #      → pins gpu_list to the GPU actually rendering games (see below), so the
@@ -19,6 +19,10 @@
 #      → contains MANGOHUD=1 so the Vulkan layer auto-loads into every
 #        game (gamescope sessions, Steam, native Vulkan apps).
 #        Picked up by systemd-user at next session login.
+#   3. ~/.local/bin/mangohud-f8d  +  ~/.config/systemd/user/mangohud-f8d.service
+#      → only on the `steamos` flavor: a tiny dependency-free daemon that makes
+#        F8 start/stop logging in Game Mode. See install_f8_daemon for why
+#        mangoapp cannot do this itself.
 #
 # GPU selection (vendor-agnostic):
 #   MangoHud logs stats for ONE GPU. On a hybrid box (an AMD/Intel iGPU beside a
@@ -44,6 +48,12 @@ ENV_FILE="$ENV_DIR/95-mangohud-logger.conf"
 GS_SESSION_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/gamescope-session-plus/sessions.d"
 GS_SESSION_FILE="$GS_SESSION_DIR/steam"
 GS_OWNED_MARKER="# Written by mangohud-logger."
+
+# The Game Mode F8 helper (installed only on the `steamos` flavor).
+F8D_NAME="mangohud-f8d"
+F8D_BIN="$HOME/.local/bin/$F8D_NAME"
+F8D_UNIT_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+F8D_UNIT="$F8D_UNIT_DIR/$F8D_NAME.service"
 
 # Detect which gamescope (Game Mode) session manager is in use — this decides
 # whether our env override is actually sourced at session start:
@@ -319,6 +329,19 @@ do_doctor() {
   else
     info "logging is currently disabled — run '$(basename "$0")' to enable"
   fi
+
+  # The Game Mode F8 helper only matters on the steamos flavor.
+  if [[ "$GS_FLAVOR" == "steamos" ]]; then
+    if systemctl --user is-active --quiet "$F8D_NAME.service" 2>/dev/null; then
+      ok "F8 in Game Mode: $F8D_NAME.service running"
+    elif [[ -x "$F8D_BIN" ]]; then
+      warn "F8 in Game Mode: helper installed but not running →"
+      warn "  systemctl --user enable --now $F8D_NAME.service"
+    else
+      warn "F8 in Game Mode: helper not installed → F8 does nothing there"
+      warn "  (re-run '$(basename "$0")' twice to reinstall, or use mangohudctl)"
+    fi
+  fi
 }
 
 usage() {
@@ -335,9 +358,305 @@ ENVIRONMENT:
   MANGOHUD_LOGGER_GPU=<index|nvidia|amd|intel>
                                     Force which GPU MangoHud logs (default: auto —
                                     prefers the discrete gaming GPU, any vendor)
+  MANGOHUD_F8D_KEY=<F1..F12|keycode>
+                                    Toggle key used by the Game Mode helper
+                                    (default F8). Set it in the service:
+                                    systemctl --user edit mangohud-f8d
 
 Works across AMD/Intel CPUs and NVIDIA/AMD/Intel GPUs, single- or multi-GPU.
 EOF
+}
+
+# ── F8 in Game Mode ─────────────────────────────────────────────────────────
+# mangoapp *does* implement toggle_logging, but its keybind can never fire in
+# Game Mode: it detects the key with XQueryKeymap on the X display it was
+# launched with (Steam's xwayland), while /usr/lib/steamos/gamescope-session
+# runs `gamescope --xwayland-count 2` with STEAM_MULTIPLE_XWAYLANDS=1 — so a
+# running game gets its *own* xwayland server and the keypress is delivered
+# there. mangoapp polls the wrong X server and sees nothing.
+#
+# mangohud-f8d sidesteps X entirely: it reads the key straight off the evdev
+# device and pokes mangoapp with mangohudctl, which talks over a kernel-global
+# SysV message queue and needs neither a display nor window focus. It no-ops
+# while mangoapp isn't running, so on the desktop the in-game Vulkan layer keeps
+# handling F8 itself and you don't get a double toggle.
+install_f8_daemon() {
+  if ! command -v python3 >/dev/null 2>&1; then
+    warn "python3 not found — skipping the F8 helper; use mangohudctl by hand in Game Mode."
+    return 1
+  fi
+  if ! command -v mangohudctl >/dev/null 2>&1; then
+    warn "mangohudctl not found (ships with MangoHud) — skipping the F8 helper."
+    return 1
+  fi
+
+  mkdir -p "$(dirname "$F8D_BIN")" "$F8D_UNIT_DIR"
+
+  cat > "$F8D_BIN" <<'MANGOHUD_F8D_PY'
+#!/usr/bin/env python3
+"""mangohud-f8d — make F8 start/stop MangoHud logging in SteamOS Game Mode.
+
+Why this exists
+---------------
+In Game Mode the thing drawing the HUD is *mangoapp*, not the in-game Vulkan
+layer. mangoapp does implement `toggle_logging`, but it detects the key with
+XQueryKeymap on the X display it was launched with — Steam's xwayland. The
+session runs `gamescope --xwayland-count 2` with STEAM_MULTIPLE_XWAYLANDS=1, so
+a running game gets its *own* xwayland server and your keypresses are delivered
+there. mangoapp polls the wrong X server and never sees the key.
+
+So instead of going through X at all, this daemon reads the key straight off the
+evdev device and pokes mangoapp over its message queue with mangohudctl, which
+needs neither a display nor window focus.
+
+It deliberately does nothing while mangoapp isn't running, so in Desktop Mode
+the normal in-game Vulkan layer keeps handling F8 by itself and you don't get a
+double toggle.
+
+Env:
+  MANGOHUD_F8D_KEY   key name (F1..F12) or raw evdev keycode. Default F8.
+"""
+
+import fcntl
+import glob
+import os
+import select
+import struct
+import subprocess
+import sys
+import time
+
+EV_KEY = 0x01
+KEY_NAMES = {f"F{n}": code for n, code in zip(range(1, 13),
+                                              [59, 60, 61, 62, 63, 64, 65, 66, 67, 68, 87, 88])}
+
+# struct input_event { struct timeval time; __u16 type; __u16 code; __s32 value; }
+EVENT_FMT = "llHHi"
+EVENT_SIZE = struct.calcsize(EVENT_FMT)
+
+RESCAN_SECONDS = 3.0
+DEBOUNCE_SECONDS = 0.4
+
+
+def log(msg):
+    print(f"mangohud-f8d: {msg}", file=sys.stderr, flush=True)
+
+
+def _ioc(direction, typ, nr, size):
+    return (direction << 30) | (size << 16) | (typ << 8) | nr
+
+
+def _eviocgbit(ev, nbytes):
+    return _ioc(2, ord("E"), 0x20 + ev, nbytes)
+
+
+def _eviocgname(nbytes):
+    return _ioc(2, ord("E"), 0x06, nbytes)
+
+
+def supports_key(fd, code):
+    """True if this device advertises the given key in its EV_KEY bitmap."""
+    nbytes = (code // 8) + 1
+    buf = bytearray(nbytes)
+    try:
+        fcntl.ioctl(fd, _eviocgbit(EV_KEY, nbytes), buf)
+    except OSError:
+        return False
+    return bool(buf[code // 8] & (1 << (code % 8)))
+
+
+def device_name(fd):
+    buf = bytearray(256)
+    try:
+        fcntl.ioctl(fd, _eviocgname(len(buf)), buf)
+    except OSError:
+        return "?"
+    return buf.split(b"\0", 1)[0].decode("utf-8", "replace")
+
+
+def mangoapp_pid():
+    """PID of the running mangoapp, or None."""
+    try:
+        out = subprocess.run(["pgrep", "-x", "mangoapp"],
+                             capture_output=True, text=True, timeout=5)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    if out.returncode != 0:
+        return None
+    return out.stdout.split()[0] if out.stdout.split() else None
+
+
+def set_log_session(on):
+    try:
+        res = subprocess.run(["mangohudctl", "set", "log_session", "true" if on else "false"],
+                             capture_output=True, text=True, timeout=10)
+    except (OSError, subprocess.TimeoutExpired) as exc:
+        log(f"mangohudctl failed: {exc}")
+        return False
+    if res.returncode != 0:
+        log(f"mangohudctl exited {res.returncode}: {res.stderr.strip() or res.stdout.strip()}")
+        return False
+    return True
+
+
+class Watcher:
+    """Keeps an fd open on every input device that can report our key."""
+
+    def __init__(self, keycode):
+        self.keycode = keycode
+        self.fds = {}  # path -> fd
+
+    def rescan(self):
+        seen = set()
+        for path in sorted(glob.glob("/dev/input/event*")):
+            seen.add(path)
+            if path in self.fds:
+                continue
+            try:
+                fd = os.open(path, os.O_RDONLY | os.O_NONBLOCK)
+            except OSError:
+                continue  # no ACL for us, or it vanished mid-scan
+            if supports_key(fd, self.keycode):
+                self.fds[path] = fd
+                log(f"watching {path} ({device_name(fd)})")
+            else:
+                os.close(fd)
+        for path in [p for p in self.fds if p not in seen]:
+            self.drop(path)
+
+    def drop(self, path):
+        fd = self.fds.pop(path, None)
+        if fd is not None:
+            log(f"dropped {path}")
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+
+    def read_presses(self, fd):
+        """Yield once per fresh press (value 1); autorepeat (2) is ignored."""
+        path = next((p for p, f in self.fds.items() if f == fd), None)
+        try:
+            data = os.read(fd, EVENT_SIZE * 64)
+        except BlockingIOError:
+            return
+        except OSError:
+            if path:
+                self.drop(path)  # unplugged
+            return
+        for off in range(0, len(data) - EVENT_SIZE + 1, EVENT_SIZE):
+            _, _, etype, code, value = struct.unpack(EVENT_FMT, data[off:off + EVENT_SIZE])
+            if etype == EV_KEY and code == self.keycode and value == 1:
+                yield
+
+
+def main():
+    raw = os.environ.get("MANGOHUD_F8D_KEY", "F8").strip().upper()
+    keycode = KEY_NAMES.get(raw)
+    if keycode is None:
+        if not raw.isdigit():
+            log(f"bad MANGOHUD_F8D_KEY={raw!r} (use F1..F12 or an evdev keycode)")
+            return 2
+        keycode = int(raw)
+    log(f"starting — toggle key {raw} (evdev code {keycode})")
+
+    watcher = Watcher(keycode)
+    watcher.rescan()
+    if not watcher.fds:
+        log("no readable keyboard yet — will keep rescanning")
+
+    logging_on = False
+    known_pid = None
+    last_toggle = 0.0
+    next_rescan = time.monotonic() + RESCAN_SECONDS
+
+    while True:
+        timeout = max(0.0, next_rescan - time.monotonic())
+        try:
+            ready, _, _ = select.select(list(watcher.fds.values()), [], [], timeout)
+        except OSError:
+            ready = []  # a watched fd died; the rescan below cleans it up
+        if time.monotonic() >= next_rescan:
+            watcher.rescan()
+            next_rescan = time.monotonic() + RESCAN_SECONDS
+
+        pid = mangoapp_pid() if ready else known_pid
+        if pid != known_pid:
+            # mangoapp restarted, so whatever we thought its state was is stale.
+            logging_on = False
+            known_pid = pid
+
+        for fd in ready:
+            for _ in watcher.read_presses(fd):
+                now = time.monotonic()
+                if now - last_toggle < DEBOUNCE_SECONDS:
+                    continue
+                if pid is None:
+                    log(f"{raw} pressed, but mangoapp isn't running — ignoring "
+                        "(in Desktop Mode the Vulkan layer handles the key itself)")
+                    continue
+                last_toggle = now
+                want = not logging_on
+                if set_log_session(want):
+                    logging_on = want
+                    log("logging STARTED" if want else "logging STOPPED — CSV written")
+
+
+if __name__ == "__main__":
+    try:
+        sys.exit(main())
+    except KeyboardInterrupt:
+        pass
+MANGOHUD_F8D_PY
+  chmod +x "$F8D_BIN"
+
+  cat > "$F8D_UNIT" <<EOF
+$GS_OWNED_MARKER
+[Unit]
+Description=MangoHud F8 logging toggle for SteamOS Game Mode
+After=graphical-session.target
+
+[Service]
+Type=simple
+ExecStart=$F8D_BIN
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=default.target
+EOF
+
+  if ! command -v systemctl >/dev/null 2>&1; then
+    warn "no systemctl — start the helper yourself: $F8D_BIN &"
+    return 1
+  fi
+  systemctl --user daemon-reload >/dev/null 2>&1 || true
+  if ! systemctl --user enable --now "$F8D_NAME.service" >/dev/null 2>&1; then
+    warn "could not enable $F8D_NAME.service — try: systemctl --user enable --now $F8D_NAME.service"
+    return 1
+  fi
+  return 0
+}
+
+# Undo install_f8_daemon. Sets f8d_removed=1 if anything was actually removed.
+remove_f8_daemon() {
+  f8d_removed=0
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user disable --now "$F8D_NAME.service" >/dev/null 2>&1 || true
+  fi
+  # Only remove the unit if WE wrote it.
+  if [[ -f "$F8D_UNIT" ]] && head -1 "$F8D_UNIT" | grep -qF "$GS_OWNED_MARKER"; then
+    rm -f "$F8D_UNIT"
+    f8d_removed=1
+  fi
+  if [[ -f "$F8D_BIN" ]]; then
+    rm -f "$F8D_BIN"
+    f8d_removed=1
+  fi
+  if command -v systemctl >/dev/null 2>&1; then
+    systemctl --user daemon-reload >/dev/null 2>&1 || true
+  fi
+  return 0
 }
 
 # do_toggle — the original enable/disable behavior (default action).
@@ -368,6 +687,8 @@ do_toggle() {
     env_removed=1
   fi
 
+  remove_f8_daemon
+
   # Only remove the gamescope session override if WE wrote it.
   gs_removed=0
   if [[ -f "$GS_SESSION_FILE" ]] && head -1 "$GS_SESSION_FILE" | grep -qF "$GS_OWNED_MARKER"; then
@@ -377,6 +698,9 @@ do_toggle() {
 
   ok "MangoHud logging disabled"
   info "existing logs kept in: $LOG_DIR"
+  if (( f8d_removed )); then
+    info "removed: the $F8D_NAME F8 helper (binary + user service)"
+  fi
   if (( env_removed )); then
     info "removed: $ENV_FILE"
     info "MANGOHUD env var stays set in the *current* session until logout"
@@ -502,6 +826,13 @@ EOF
   fi
   [[ -z "$(cpu_temp_source)" ]] && warn "no known CPU temp sensor found — cpu_temp may read 0."
 
+  # On the steamos flavor the logger is mangoapp, whose keybind cannot work —
+  # install the evdev helper so F8 still toggles logging in Game Mode.
+  f8d_ok=0
+  if [[ "$GS_FLAVOR" == "steamos" ]]; then
+    if install_f8_daemon; then f8d_ok=1; fi
+  fi
+
   ok "MangoHud logger enabled — logging stays OFF until you start it by hand"
   info "log folder:   $LOG_DIR"
   info "toggle key:   F8 starts logging, F8 again stops it and writes the CSV"
@@ -522,11 +853,18 @@ EOF
     # The logger there is mangoapp, which ignores the F8 keybind — start/stop
     # by hand with mangohudctl instead.
     info "→ the logger config is GLOBAL via MANGOHUD_CONFIG — no per-game launch options."
-    warn "F8 does NOT work in Game Mode (mangoapp ignores the keybind). Start/stop with:"
-    printf '    \033[1mmangohudctl set log_session true\033[0m    # start\n'
-    printf '    \033[1mmangohudctl set log_session false\033[0m   # stop + write CSV\n'
+    if (( f8d_ok )); then
+      ok "F8 works in Game Mode — installed $F8D_NAME.service (reads the key from"
+      info "      evdev and toggles mangoapp via mangohudctl; mangoapp's own keybind"
+      info "      polls Steam's xwayland, but each game gets its own X server)."
+      info "      debug: journalctl --user -u $F8D_NAME    key: MANGOHUD_F8D_KEY=F10"
+    else
+      warn "F8 will NOT work in Game Mode (helper not installed). Start/stop with:"
+      printf '    \033[1mmangohudctl set log_session true\033[0m    # start\n'
+      printf '    \033[1mmangohudctl set log_session false\033[0m   # stop + write CSV\n'
+    fi
     warn "log out and back into Game Mode (or reboot) so environment.d takes effect."
-    info "for the in-game Vulkan layer (F8 works) in a single game, use launch options:"
+    info "for the in-game Vulkan layer in a single game, use launch options:"
     printf '    \033[1m%s\033[0m\n' "$LAUNCH_OPT"
   else
     warn "log out and back in (or restart your gamescope session) so the env var takes effect."
